@@ -32,8 +32,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	brrr "github.com/molecule-man/go-brrr"
 
 	tls "github.com/bogdanfinn/utls"
 
@@ -2981,27 +2981,73 @@ func (gz *gzipReader) Close() error {
 	return gz.body.Close()
 }
 
-// brReader lazily wraps a response body into an
-// io.ReadCloser, will call gzip.NewReader on first
-// call to read
+var brReaderPool sync.Pool
+
+type brBodySource struct {
+	body  io.ReadCloser
+	seen  bool
+	empty bool
+}
+
+func (s *brBodySource) Read(p []byte) (int, error) {
+	n, err := s.body.Read(p)
+	if n > 0 {
+		s.seen = true
+	} else if err == io.EOF && !s.seen {
+		s.empty = true
+	}
+	return n, err
+}
+
+// brReader lazily wraps a response body into an io.ReadCloser, pulling a
+// pooled brotli decoder on the first Read and returning it at EOF.
 type brReader struct {
-	_    incomparable
-	body io.ReadCloser
-	zr   *brotli.Reader
-	zerr error
+	_      incomparable
+	body   io.ReadCloser
+	src    brBodySource
+	zr     *brrr.Reader
+	zerr   error
+	mu     sync.Mutex
+	closed bool
 }
 
 func (br *brReader) Read(p []byte) (n int, err error) {
+	br.mu.Lock()
+	closed := br.closed
+	br.mu.Unlock()
+	if closed {
+		return 0, errReadOnClosedResBody
+	}
 	if br.zerr != nil {
 		return 0, br.zerr
 	}
 	if br.zr == nil {
-		br.zr = brotli.NewReader(br.body)
+		br.src = brBodySource{body: br.body}
+		if zr, ok := brReaderPool.Get().(*brrr.Reader); ok {
+			zr.Reset(&br.src)
+			br.zr = zr
+		} else {
+			br.zr = brrr.NewReader(&br.src)
+		}
 	}
-	return br.zr.Read(p)
+	n, err = br.zr.Read(p)
+	if err != nil && br.src.empty && n == 0 {
+		err = io.EOF
+	}
+	if err == io.EOF {
+		zr := br.zr
+		br.zr = nil
+		br.zerr = io.EOF
+		zr.Reset(nil)
+		brReaderPool.Put(zr)
+	}
+	return n, err
 }
 
 func (br *brReader) Close() error {
+	br.mu.Lock()
+	br.closed = true
+	br.mu.Unlock()
 	return br.body.Close()
 }
 
@@ -3072,35 +3118,62 @@ func (dr *deflateReader) Close() error {
 // Without the limit a server could make the decoder allocate up to its default of 512MB.
 const zstdMaxWindowSize = 8 << 20
 
-// zstdReader wraps a response body so it can lazily
-// call zstd.NewReader on the first call to Read
+var zstdReaderPool sync.Pool
+
+// zstdReader wraps a response body so it can lazily pull a pooled zstd.Decoder
+// on the first Read and recycle it at EOF.
 type zstdReader struct {
-	body io.ReadCloser // underlying Response.Body
-	zr   *zstd.Decoder // lazily-initialized zstd reader
-	zerr error         // sticky error
+	_      incomparable
+	body   io.ReadCloser // underlying Response.Body
+	zr     *zstd.Decoder // lazily-initialized zstd reader
+	zerr   error         // sticky error
+	mu     sync.Mutex    // guards closed
+	closed bool          // whether Close was called
 }
 
 func (zs *zstdReader) Read(p []byte) (n int, err error) {
+	zs.mu.Lock()
+	closed := zs.closed
+	zs.mu.Unlock()
+	if closed {
+		return 0, errReadOnClosedResBody
+	}
 	if zs.zerr != nil {
 		return 0, zs.zerr
 	}
 	if zs.zr == nil {
-		// A single decoder goroutine suffices for one response body and keeps the per-response cost low.
-		zs.zr, err = zstd.NewReader(zs.body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(zstdMaxWindowSize))
+		if zr, ok := zstdReaderPool.Get().(*zstd.Decoder); ok {
+			if err = zr.Reset(zs.body); err != nil {
+				_ = zr.Reset(nil)
+				zstdReaderPool.Put(zr)
+			} else {
+				zs.zr = zr
+			}
+		} else {
+			// A single decoder goroutine suffices for one response body and keeps the per-response cost low.
+			zs.zr, err = zstd.NewReader(zs.body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(zstdMaxWindowSize))
+		}
 		if err != nil {
+			zs.zr = nil
 			zs.zerr = err
 			return 0, err
 		}
 	}
-	return zs.zr.Read(p)
+	n, err = zs.zr.Read(p)
+	if err == io.EOF {
+		zr := zs.zr
+		zs.zr = nil
+		zs.zerr = io.EOF
+		_ = zr.Reset(nil)
+		zstdReaderPool.Put(zr)
+	}
+	return n, err
 }
 
 func (zs *zstdReader) Close() error {
-	if zs.zr != nil {
-		zs.zr.Close() // zs.zr.Close() does not return a value, hence it's not checked for an error
-	}
-
-	// Close body and return error
+	zs.mu.Lock()
+	zs.closed = true
+	zs.mu.Unlock()
 	return zs.body.Close()
 }
 
