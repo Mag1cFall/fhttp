@@ -3,7 +3,7 @@ module github.com/Mag1cFall/fhttp
 go 1.27
 
 require (
-	github.com/bogdanfinn/utls v1.8.2-barnius
+	github.com/bogdanfinn/utls v1.8.3-barnius
 	github.com/klauspost/compress v1.20.1
 	github.com/molecule-man/go-brrr v1.2.0
 	golang.org/x/net v0.59.0

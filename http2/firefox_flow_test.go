@@ -123,3 +123,79 @@ func TestTransportFirefoxFlowControl(t *testing.T) {
 		})
 	}
 }
+
+// TestTransportFirefoxConnWindowAfterCanceledStreams 断言取消后仍到达的 DATA 不改变连接窗口的归还，之后的大响应能读完
+func TestTransportFirefoxConnWindowAfterCanceledStreams(t *testing.T) {
+	const canceled, late, response = 10, 1 << 20, 16 << 20
+	ct := firefoxFlowTester(t)
+	ct.client = func() error {
+		for range canceled {
+			req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
+			res, err := ct.tr.RoundTrip(req)
+			if err != nil {
+				return err
+			}
+			res.Body.Close()
+		}
+		req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
+		res, err := ct.tr.RoundTrip(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		n, err := io.Copy(io.Discard, res.Body)
+		if err != nil || n != response {
+			return fmt.Errorf("read %d bytes, %v", n, err)
+		}
+		return nil
+	}
+	ct.server = func() error {
+		ct.greet()
+		var buf bytes.Buffer
+		encoder := hpack.NewEncoder(&buf)
+		respond := func(stream uint32) {
+			buf.Reset()
+			encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+			ct.fr.WriteHeaders(HeadersFrameParam{StreamID: stream, EndHeaders: true, BlockFragment: buf.Bytes()})
+		}
+		chunk := make([]byte, 16384)
+		window := 12517377 + 65535
+		streams, stream, left := 0, uint32(0), 0
+		for {
+			for left > 0 && window >= len(chunk) {
+				left -= len(chunk)
+				window -= len(chunk)
+				if err := ct.fr.WriteData(stream, left == 0, chunk); err != nil {
+					return err
+				}
+				if left == 0 {
+					return nil
+				}
+			}
+			f, err := readFrameTimeout(ct.fr, 5*time.Second)
+			if err != nil {
+				return fmt.Errorf("connection window %d with %d bytes left to send: %v", window, left, err)
+			}
+			switch f := f.(type) {
+			case *HeadersFrame:
+				streams++
+				respond(f.StreamID)
+				if streams > canceled {
+					stream, left = f.StreamID, response
+				}
+			case *RSTStreamFrame:
+				for sent := 0; sent < late; sent += len(chunk) {
+					window -= len(chunk)
+					if err := ct.fr.WriteData(f.StreamID, false, chunk); err != nil {
+						return err
+					}
+				}
+			case *WindowUpdateFrame:
+				if f.StreamID == 0 && f.Increment != 12517377 {
+					window += int(f.Increment)
+				}
+			}
+		}
+	}
+	ct.run()
+}
