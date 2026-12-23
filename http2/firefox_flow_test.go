@@ -124,7 +124,7 @@ func TestTransportFirefoxFlowControl(t *testing.T) {
 	}
 }
 
-// TestTransportFirefoxConnWindowAfterCanceledStreams 断言取消后仍到达的 DATA 不改变连接窗口的归还，之后的大响应能读完
+// TestTransportFirefoxConnWindowAfterCanceledStreams 断言取消后仍到达的 DATA 与其他字节一起累计到 4 MiB 才归还连接窗口，之后的大响应能读完
 func TestTransportFirefoxConnWindowAfterCanceledStreams(t *testing.T) {
 	const canceled, late, response = 10, 1 << 20, 16 << 20
 	ct := firefoxFlowTester(t)
@@ -192,6 +192,9 @@ func TestTransportFirefoxConnWindowAfterCanceledStreams(t *testing.T) {
 				}
 			case *WindowUpdateFrame:
 				if f.StreamID == 0 && f.Increment != 12517377 {
+					if f.Increment < 4<<20 {
+						return fmt.Errorf("connection WINDOW_UPDATE %d, want at least 4 MiB", f.Increment)
+					}
 					window += int(f.Increment)
 				}
 			}

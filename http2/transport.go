@@ -2550,10 +2550,7 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	var connAdd, streamAdd int32
 
 	if threshold := int32(cc.t.WindowUpdateThreshold); threshold != 0 {
-		if unacked := int32(cc.connFlow) + initialWindowSize - cc.inflow.available(); unacked >= threshold {
-			connAdd = unacked
-			cc.inflow.add(connAdd)
-		}
+		connAdd = cc.ackConn()
 		if err == nil {
 			if unacked := int32(cc.streamFlow+cc.t.StreamWindowUpdate) - cs.inflow.n - int32(cs.bufPipe.Len()); unacked >= threshold {
 				streamAdd = unacked
@@ -2617,6 +2614,28 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	return
 }
 
+// ackConn 返回 WindowUpdateThreshold 模式下此刻应归还的连接窗口并计入 cc.inflow，未到阈值时为 0
+// 调用时须持有 cc.mu
+func (cc *ClientConn) ackConn() int32 {
+	unacked := int32(cc.connFlow) + initialWindowSize - cc.inflow.available()
+	if unacked < int32(cc.t.WindowUpdateThreshold) {
+		return 0
+	}
+	cc.inflow.add(unacked)
+	return unacked
+}
+
+// refundConn 归还 n 字节不会再被读取的连接窗口，WindowUpdateThreshold 非零时与其他未确认字节一起累计到阈值再归还
+// 调用时须持有 cc.mu 与 cc.wmu
+func (cc *ClientConn) refundConn(n int32) {
+	if cc.t.WindowUpdateThreshold == 0 {
+		cc.inflow.add(n)
+	} else if n = cc.ackConn(); n == 0 {
+		return
+	}
+	cc.fr.WriteWindowUpdate(0, mustUint31(n))
+}
+
 var errClosedResponseBody = errors.New("http2: response body closed")
 
 func (b transportResponseBody) Close() error {
@@ -2639,8 +2658,7 @@ func (b transportResponseBody) Close() error {
 		}
 		// Return connection-level flow control.
 		if unread > 0 {
-			cc.inflow.add(int32(unread))
-			cc.fr.WriteWindowUpdate(0, uint32(unread))
+			cc.refundConn(int32(unread))
 		}
 		cc.bw.Flush()
 		cc.wmu.Unlock()
@@ -2674,14 +2692,16 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		// we canceled, but not things which were closed normally
 		// by the peer? Tough without accumulating too much state.
 
-		// But at least return their flow control. These bytes were
-		// never taken from cc.inflow (only a known stream's take does
-		// that), so hand them back to the peer without adding them
-		// to cc.inflow; adding them would let it drift above the real
-		// connection window.
+		// But at least return their flow control.
 		if f.Length > 0 {
+			cc.mu.Lock()
+			defer cc.mu.Unlock()
+			if cc.inflow.available() < int32(f.Length) {
+				return ConnectionError(ErrCodeFlowControl)
+			}
+			cc.inflow.take(int32(f.Length))
 			cc.wmu.Lock()
-			cc.fr.WriteWindowUpdate(0, uint32(f.Length))
+			cc.refundConn(int32(f.Length))
 			cc.bw.Flush()
 			cc.wmu.Unlock()
 		}
@@ -2732,9 +2752,8 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			refund += len(data)
 		}
 		if refund > 0 {
-			cc.inflow.add(int32(refund))
 			cc.wmu.Lock()
-			cc.fr.WriteWindowUpdate(0, uint32(refund))
+			cc.refundConn(int32(refund))
 			if !didReset {
 				cs.inflow.add(int32(refund))
 				cc.fr.WriteWindowUpdate(cs.ID, uint32(refund))
